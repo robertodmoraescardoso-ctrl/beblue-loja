@@ -857,6 +857,32 @@
     </div>
     <div id="cart-footer">
       <div class="summary-row total"><span>Subtotal</span><span class="mono" id="cart-total">R$ 0,00</span></div>
+
+      <div id="bloco-cupom" style="margin-top:12px;">
+        <div id="cupom-form" style="display:flex;gap:8px;align-items:center;">
+          <input id="cupom-input" type="text" inputmode="latin" autocomplete="off" spellcheck="false"
+                 placeholder="Tem cupom? Digite aqui"
+                 style="flex:1;min-width:0;padding:10px 12px;border:1px solid var(--line,#ddd);
+                        border-radius:8px;font:inherit;text-transform:uppercase;">
+          <button type="button" id="cupom-btn" class="btn"
+                  style="white-space:nowrap;padding:10px 14px;">Aplicar</button>
+        </div>
+        <div id="cupom-msg" style="font-size:13px;margin-top:7px;display:none;"></div>
+        <div id="cupom-ativo" style="display:none;align-items:center;gap:8px;margin-top:2px;font-size:14px;">
+          <span>Cupom <b id="cupom-ativo-cod"></b> aplicado</span>
+          <button type="button" id="cupom-remover"
+                  style="background:none;border:0;padding:0;font:inherit;text-decoration:underline;
+                         cursor:pointer;opacity:.6;">remover</button>
+        </div>
+      </div>
+
+      <div class="summary-row" id="linha-desconto" style="display:none;margin-top:10px;">
+        <span>Desconto do cupom</span><span class="mono" id="cart-desconto">− R$ 0,00</span>
+      </div>
+      <div class="summary-row total" id="linha-com-desconto" style="display:none;">
+        <span>Subtotal com desconto</span><span class="mono" id="cart-total-desc">R$ 0,00</span>
+      </div>
+
       <p class="muted-frete" style="margin-top:6px;">A taxa de entrega é calculada na próxima etapa.</p>
       <button class="btn btn-primary btn-block" id="btn-ir-checkout" style="margin-top:14px;">Continuar para meus dados</button>
     </div>
@@ -1045,6 +1071,7 @@ function montarPedidoParaApi(){
       return { produto_id: item.produtoId, cod: p ? p.cod : '', nome: p ? p.nome : '', tamanho: item.tamanho, qtd: item.qtd, preco_unit: p ? p.preco : 0 };
     }),
     total: calcularTotal(),
+    cupom: cupom ? cupom.codigo : null,
     modo_entrega: modoEntrega,
     taxa_entrega: Number(taxaEntrega) || 0,
     distancia_km: distanciaKm ? Number(distanciaKm.toFixed(1)) : null,
@@ -1532,8 +1559,17 @@ function calcularSubtotal(){
   }, 0);
 }
 /* Valor final que o cliente paga: produtos + taxa de entrega. */
+/* Cupom de influenciador. O desconto incide só sobre o produto, nunca sobre a
+   entrega — quem leva a taxa é quem entrega. O valor final é sempre recalculado
+   pelo banco na criar_pedido; o que a loja mostra aqui é só a prévia. */
+let cupom = null;   // { codigo, desconto_pct } ou null
+
+function calcularDesconto(){
+  if (!cupom) return 0;
+  return Math.round(calcularSubtotal() * Number(cupom.desconto_pct) ) / 100;
+}
 function calcularTotal(){
-  return calcularSubtotal() + (Number(taxaEntrega) || 0);
+  return calcularSubtotal() - calcularDesconto() + (Number(taxaEntrega) || 0);
 }
 function renderCarrinho(){
   const lista = document.getElementById('cart-list');
@@ -1569,6 +1605,7 @@ function renderCarrinho(){
     });
   });
   document.getElementById('cart-total').textContent = formatBRL(calcularSubtotal());
+  pintarCupom();
 }
 document.getElementById('open-cart-btn').addEventListener('click', () => {
   renderCarrinho();
@@ -1577,6 +1614,91 @@ document.getElementById('open-cart-btn').addEventListener('click', () => {
 document.getElementById('close-carrinho').addEventListener('click', () => {
   document.getElementById('overlay-carrinho').classList.remove('active');
 });
+/* =========================================================
+   CUPOM
+========================================================= */
+function pintarCupom(){
+  const temCupom  = Boolean(cupom);
+  const desconto  = calcularDesconto();
+  const form      = document.getElementById('cupom-form');
+  const ativo     = document.getElementById('cupom-ativo');
+  const linhaDesc = document.getElementById('linha-desconto');
+  const linhaTot  = document.getElementById('linha-com-desconto');
+  if (!form) return;
+
+  form.style.display  = temCupom ? 'none' : 'flex';
+  ativo.style.display = temCupom ? 'flex' : 'none';
+  if (temCupom) document.getElementById('cupom-ativo-cod').textContent = cupom.codigo;
+
+  const mostra = temCupom && desconto > 0 ? '' : 'none';
+  linhaDesc.style.display = mostra;
+  linhaTot.style.display  = mostra;
+  if (temCupom){
+    document.getElementById('cart-desconto').textContent  = '− ' + formatBRL(desconto);
+    document.getElementById('cart-total-desc').textContent = formatBRL(calcularSubtotal() - desconto);
+  }
+}
+
+function msgCupom(texto, erro){
+  const el = document.getElementById('cupom-msg');
+  if (!texto){ el.style.display = 'none'; return; }
+  el.textContent = texto;
+  el.style.color = erro ? '#b4442a' : '#1d7a7a';
+  el.style.display = 'block';
+}
+
+/* O código é conferido no banco por uma função que devolve só o percentual —
+   a lista de influenciadores não fica exposta na loja. */
+async function aplicarCupom(){
+  const cfg = CONFIG.integracaoAdmin;
+  const campo = document.getElementById('cupom-input');
+  const codigo = (campo.value || '').trim();
+  if (!codigo){ msgCupom('Digite o código do cupom.', true); return; }
+  if (!cfg.ativo || !cfg.apiUrl || !cfg.apiKey){
+    msgCupom('Não foi possível validar agora. Tente de novo em instantes.', true); return;
+  }
+
+  const botao = document.getElementById('cupom-btn');
+  botao.disabled = true; msgCupom('Conferindo…', false);
+  try {
+    const resp = await fetch(`${cfg.apiUrl}/rpc/fn_validar_cupom`, {
+      method: 'POST', headers: headersApi(), body: JSON.stringify({ p_codigo: codigo })
+    });
+    if (!resp.ok) throw new Error('resposta ' + resp.status);
+    const r = await resp.json();
+    if (r && r.ok){
+      cupom = { codigo: r.codigo, desconto_pct: Number(r.desconto_pct) };
+      msgCupom('', false);
+      renderCarrinho();
+    } else {
+      const motivo = r && r.motivo;
+      msgCupom(
+        motivo === 'EXPIRADO' ? 'Esse cupom já venceu.' :
+        motivo === 'INATIVO'  ? 'Esse cupom não está mais valendo.' :
+                                'Cupom não encontrado. Confira o código.', true);
+    }
+  } catch (e){
+    console.warn('Falha ao validar cupom:', e);
+    msgCupom('Não conseguimos conferir o cupom agora. Tente de novo.', true);
+  } finally {
+    botao.disabled = false;
+  }
+}
+
+function removerCupom(){
+  cupom = null;
+  const campo = document.getElementById('cupom-input');
+  if (campo) campo.value = '';
+  msgCupom('', false);
+  renderCarrinho();
+}
+
+document.getElementById('cupom-btn').addEventListener('click', aplicarCupom);
+document.getElementById('cupom-remover').addEventListener('click', removerCupom);
+document.getElementById('cupom-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter'){ e.preventDefault(); aplicarCupom(); }
+});
+
 document.getElementById('btn-ir-checkout').addEventListener('click', () => {
   if (carrinho.length === 0) return;
   document.getElementById('overlay-carrinho').classList.remove('active');
@@ -1775,8 +1897,12 @@ function gerarPagamento(){
   const linhaEntrega = modoEntrega === 'retirada'
     ? '<span>Retirada na loja</span><span>Sem taxa</span>'
     : `<span>Taxa de entrega${distanciaKm ? ` (${distanciaKm.toFixed(1)} km)` : ''}</span><span>${formatBRL(taxaEntrega)}</span>`;
+  const linhaCupom = cupom
+    ? `<div class="linha-valor"><span>Cupom ${cupom.codigo}</span><span>− ${formatBRL(calcularDesconto())}</span></div>`
+    : '';
   detalhe.innerHTML = `
     <div class="linha-valor"><span>Produtos</span><span>${formatBRL(calcularSubtotal())}</span></div>
+    ${linhaCupom}
     <div class="linha-valor">${linhaEntrega}</div>`;
 
   // O pedido entra no painel como "aguardando pagamento" assim que o cliente
