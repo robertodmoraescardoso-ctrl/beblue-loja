@@ -1143,7 +1143,12 @@ async function enviarPedidoParaApi(){
       body: JSON.stringify({ p_pedido: montarPedidoParaApi() })
     });
 
-    if (resp.ok) return { ok:true };
+    if (resp.ok){
+      // A criar_pedido devolve { id, ok, total, status, desconto }. O id é o
+      // que permite avisar o cliente por e-mail logo em seguida.
+      const r = await resp.json().catch(()=> null);
+      return { ok:true, pedidoId: (r && r.id) ? Number(r.id) : null };
+    }
 
     const erro = await resp.json().catch(()=> ({}));
     const bruto = String(erro.message || erro.hint || '');
@@ -1153,6 +1158,31 @@ async function enviarPedidoParaApi(){
   } catch (erro){
     console.error('Falha de conexão ao registrar pedido:', erro);
     return { ok:false, motivo:'Sem conexão para registrar o pedido. Verifique sua internet e tente de novo.' };
+  }
+}
+
+/* Avisa o cliente por e-mail que o pedido chegou. Roda depois que o banco já
+   aceitou o pedido, e NUNCA derruba a confirmação: se o e-mail falhar, o
+   pedido continua válido e o cliente continua vendo a tela de sucesso. O
+   pedido é a verdade, o e-mail é só o aviso.
+
+   A função no servidor só aceita este tipo de chamada vinda da loja, só para
+   pedido criado há menos de 30 minutos e só uma vez por pedido — a chave
+   daqui é pública, então a regra tem que estar lá, não aqui. */
+async function avisarPedidoRecebido(pedidoId){
+  if (!pedidoId) return;
+  const cfg = CONFIG.integracaoAdmin;
+  if (!cfg.ativo || !cfg.apiUrl || !cfg.apiKey) return;
+  const urlFuncao = cfg.apiUrl.replace(/\/rest\/v1\/?$/, '') + '/functions/v1/enviar-email';
+  try {
+    const resp = await fetch(urlFuncao, {
+      method: 'POST',
+      headers: headersApi(),
+      body: JSON.stringify({ pedido_id: pedidoId, tipo: 'recebido' })
+    });
+    if (!resp.ok) console.warn('Aviso de pedido recebido não saiu:', resp.status);
+  } catch (e){
+    console.warn('Aviso de pedido recebido não saiu:', e);
   }
 }
 
@@ -2408,6 +2438,9 @@ document.getElementById('btn-confirmar-pagamento').addEventListener('click', asy
     aviso.scrollIntoView({ behavior:'smooth', block:'center' });
     return;   // não mostra tela de sucesso: o pedido NÃO foi registrado
   }
+
+  // Não espera o e-mail para mostrar a tela de sucesso.
+  avisarPedidoRecebido(resultado.pedidoId);
 
   document.getElementById('sucesso-nome').textContent = cliente.nome.split(' ')[0];
   document.getElementById('sucesso-codigo').textContent = 'Pedido ' + pedidoCodigo;
