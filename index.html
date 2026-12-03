@@ -2033,7 +2033,7 @@ function separarCidadeUf(texto){
 
 /* Itens no formato da InfinitePay. Atenção: valores em CENTAVOS. */
 function itensParaInfinitePay(){
-  const itens = carrinho.map(item => {
+  let itens = carrinho.map(item => {
     const p = PRODUTOS.find(pr => pr.id === item.produtoId);
     return {
       quantity: item.qtd,
@@ -2041,7 +2041,41 @@ function itensParaInfinitePay(){
       description: `${p ? p.nome : 'Produto'} - tam. ${item.tamanho}`
     };
   });
+
+  /* CUPOM. O checkout tem que cobrar o mesmo que o carrinho mostra e o mesmo
+     que a criar_pedido grava no banco. Até 02/12/2026 isso não acontecia: os
+     itens iam com o preço cheio e o cliente pagava sem o desconto.
+
+     A InfinitePay multiplica preço por quantidade, então numa linha com 2
+     pares não dá para tirar um número ímpar de centavos. Por isso, e só
+     quando existe cupom, cada par vira uma linha de quantidade 1 e o desconto
+     é repartido centavo a centavo. A última linha leva o que sobrou, para a
+     soma fechar exata. Sem cupom nada muda. */
+  const descontoCent = Math.round(calcularDesconto() * 100);
+  if (descontoCent > 0){
+    const unidades = [];
+    itens.forEach(it => {
+      for (let i = 0; i < it.quantity; i++){
+        unidades.push({ quantity: 1, price: it.price, description: it.description });
+      }
+    });
+    const somaCent = unidades.reduce((s, u) => s + u.price, 0);
+    if (somaCent > 0 && descontoCent < somaCent){
+      let restante = descontoCent;
+      unidades.forEach((u, i) => {
+        const ultima = (i === unidades.length - 1);
+        const corte = ultima ? restante
+                             : Math.floor(descontoCent * u.price / somaCent);
+        const aplicado = Math.max(0, Math.min(corte, restante, u.price - 1));
+        u.price -= aplicado;
+        restante -= aplicado;
+      });
+      itens = unidades;
+    }
+  }
+
   // A entrega vai como item para o total cobrado bater com o do site.
+  // O desconto nunca incide sobre ela: quem leva a taxa é quem entrega.
   if (modoEntrega !== 'retirada' && Number(taxaEntrega) > 0){
     itens.push({
       quantity: 1,
