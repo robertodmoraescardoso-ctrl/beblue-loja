@@ -1169,7 +1169,7 @@ async function enviarPedidoParaApi(){
    A função no servidor só aceita este tipo de chamada vinda da loja, só para
    pedido criado há menos de 30 minutos e só uma vez por pedido — a chave
    daqui é pública, então a regra tem que estar lá, não aqui. */
-async function avisarPedidoRecebido(pedidoId){
+async function dispararEmail(pedidoId, tipo){
   if (!pedidoId) return;
   const cfg = CONFIG.integracaoAdmin;
   if (!cfg.ativo || !cfg.apiUrl || !cfg.apiKey) return;
@@ -1178,13 +1178,19 @@ async function avisarPedidoRecebido(pedidoId){
     const resp = await fetch(urlFuncao, {
       method: 'POST',
       headers: headersApi(),
-      body: JSON.stringify({ pedido_id: pedidoId, tipo: 'recebido' })
+      body: JSON.stringify({ pedido_id: pedidoId, tipo: tipo })
     });
-    if (!resp.ok) console.warn('Aviso de pedido recebido não saiu:', resp.status);
+    if (!resp.ok) console.warn(`E-mail "${tipo}" não saiu:`, resp.status);
   } catch (e){
-    console.warn('Aviso de pedido recebido não saiu:', e);
+    console.warn(`E-mail "${tipo}" não saiu:`, e);
   }
 }
+
+const avisarPedidoRecebido = (id) => dispararEmail(id, 'recebido');
+
+/* Recibo automatico. A loja so pede; quem decide e o servidor, que pergunta
+   a InfinitePay se o pagamento caiu antes de mandar qualquer coisa. */
+const enviarRecibo = (id) => dispararEmail(id, 'recibo');
 
 /* =========================================================
    ESTADO
@@ -2271,6 +2277,9 @@ async function tratarRetornoInfinitePay(){
 
   elTitulo.textContent = 'Pedido confirmado!';
 
+  // Recibo automatico, sem esperar: a tela nao pode ficar presa no e-mail.
+  if (resultado.ok) enviarRecibo(resultado.pedidoId);
+
   const textoForma = forma === 'pix'
     ? 'Pago com Pix pela InfinitePay.'
     : `Pago no cartão de crédito em ${parcelas}x pela InfinitePay.`;
@@ -2308,7 +2317,11 @@ async function confirmarPagamentoNoBanco(dados){
         p_receipt_url:     dados.receiptUrl
       })
     });
-    if (resp.ok) return { ok:true };
+    if (resp.ok){
+      // Devolve { ok, id, forma, parcelas, taxa_pct, taxa_valor, valor_liquido }
+      const r = await resp.json().catch(() => null);
+      return { ok:true, pedidoId: (r && r.id) ? Number(r.id) : null };
+    }
 
     const erro = await resp.json().catch(() => ({}));
     const bruto = String(erro.message || erro.hint || '');
