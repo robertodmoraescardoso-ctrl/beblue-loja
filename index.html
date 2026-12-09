@@ -921,10 +921,16 @@ const CONFIG = {
       cidade: "Recife",
       uf: "PE"
     },
-    origemLat: -8.0300,
-    origemLng: -34.9050,
+    /* Coordenada da propria porta da loja, conferida em 09/12/2026 no
+       OpenStreetMap a partir de "Rua Ibiapaba 90, Tamarineira, Recife".
+       A que estava aqui antes ficava 290 m fora. */
+    origemLat: -8.0320729,
+    origemLng: -34.9034173,
+    /* Faixas de entrega. Acima da ultima faixa a loja NAO cobra nada
+       automaticamente: manda o cliente combinar no WhatsApp. */
     faixas: [
       { ateKm: 10, taxa: 10 },
+      { ateKm: 15, taxa: 15 },
       { ateKm: 20, taxa: 20 }
     ]
   },
@@ -1338,54 +1344,101 @@ async function buscarEnderecoPorCep(cep){
     status.textContent = 'Endereço encontrado — confira e complete o número.';
     status.className = 'cep-status ok';
     document.getElementById('input-numero').focus();
-    calcularFrete(cep);
+    calcularFrete();
   } catch (erro) {
     status.textContent = 'Não foi possível buscar o CEP agora — preencha manualmente.';
     status.className = 'cep-status erro';
   }
 }
 
-/* Busca as coordenadas do CEP e calcula a taxa de entrega. */
-async function calcularFrete(cep){
+/* Coordenadas de um endereco, pelo OpenStreetMap.
+
+   POR QUE NAO DA PARA USAR A COORDENADA DO CEP. A API de CEP devolve o
+   CENTRO DA CIDADE, nao o endereco. Conferido em 09/12/2026: Tamarineira,
+   Boa Viagem, Bairro do Recife e Parnamirim devolvem todos o mesmo ponto,
+   -8.05389,-34.88111, que fica a 3,7 km da loja. Era exatamente por isso
+   que TODA entrega dava 3,7 km, nao importava o endereco.
+
+   O OpenStreetMap acha rua e bairro de verdade: Boa Viagem da 10,2 km,
+   Ibura 10,5 km, Jaboatao 16,6 km, Cabo 31,4 km. */
+async function coordenadasDe(consulta){
+  const url = 'https://nominatim.openstreetmap.org/search?'
+    + new URLSearchParams({ q: consulta, format: 'json', limit: '1', countrycodes: 'br' });
+  const resp = await fetch(url, { headers: { 'Accept': 'application/json' } });
+  if (!resp.ok) return null;
+  const dados = await resp.json();
+  if (!Array.isArray(dados) || dados.length === 0) return null;
+  const lat = Number(dados[0].lat), lng = Number(dados[0].lon);
+  if (!isFinite(lat) || !isFinite(lng)) return null;
+  return { lat, lng };
+}
+
+/* Link de WhatsApp ja com a mensagem escrita, para o cliente longe demais
+   ou para quando nao der para calcular. */
+function linkWhatsappEntrega(km){
+  const texto = km
+    ? `Oi! Quero comprar na Beblue. Meu endereço fica a cerca de ${km.toFixed(1)} km da loja e o site pediu para combinar a entrega por aqui.`
+    : 'Oi! Quero comprar na Beblue e preciso combinar a entrega.';
+  return `https://wa.me/${CONFIG.whatsappNumero}?text=${encodeURIComponent(texto)}`;
+}
+
+/* Calcula a taxa a partir do endereco digitado. Tenta do mais preciso para
+   o menos: rua com numero, depois bairro, depois so a cidade. Se nada for
+   encontrado, nao chuta taxa nenhuma — manda combinar no WhatsApp, porque
+   cobrar a taxa minima de quem mora longe era prejuizo silencioso. */
+async function calcularFrete(){
   const box = document.getElementById('resumo-frete');
+  const valor = (id) => (document.getElementById(id).value || '').trim();
+  const rua = valor('input-rua'), numero = valor('input-numero');
+  const bairro = valor('input-bairro'), cidade = valor('input-cidade');
+
+  if (!cidade && !bairro) return;
+
   box.style.display = 'block';
   box.className = 'resumo-frete';
   box.textContent = 'Calculando taxa de entrega...';
   entregaForaDeArea = false;
+  taxaEntrega = 0;
+  distanciaKm = null;
 
-  try {
-    const resp = await fetch(`https://brasilapi.com.br/api/cep/v2/${cep}`);
-    if (!resp.ok) throw new Error('sem coordenadas');
-    const dados = await resp.json();
-    const lat = Number(dados?.location?.coordinates?.latitude);
-    const lng = Number(dados?.location?.coordinates?.longitude);
-    if (!lat || !lng) throw new Error('sem coordenadas');
+  const tentativas = [];
+  if (rua && cidade)    tentativas.push([rua, numero, bairro, cidade].filter(Boolean).join(', '));
+  if (bairro && cidade) tentativas.push(`${bairro}, ${cidade}`);
+  if (cidade)           tentativas.push(cidade);
 
-    distanciaKm = distanciaEntre(CONFIG.entrega.origemLat, CONFIG.entrega.origemLng, lat, lng);
-    const taxa = taxaPorDistancia(distanciaKm);
-
-    if (taxa === null) {
-      taxaEntrega = 0;
-      entregaForaDeArea = true;
-      box.className = 'resumo-frete erro';
-      box.innerHTML = `Seu endereço está a aproximadamente <b>${distanciaKm.toFixed(1)} km</b> da loja,
-        fora da nossa área de entrega. Escolha <b>Retirada</b> acima ou fale conosco no WhatsApp.`;
-      return;
-    }
-
-    taxaEntrega = taxa;
-    box.className = 'resumo-frete ok';
-    box.innerHTML = `Taxa de entrega: <b>${formatBRL(taxa)}</b>
-      <span class="muted-frete">(cerca de ${distanciaKm.toFixed(1)} km da loja)</span>`;
-  } catch (erro) {
-    // Sem coordenadas: não dá para calcular automaticamente.
-    distanciaKm = null;
-    taxaEntrega = CONFIG.entrega.faixas[0].taxa;
-    box.className = 'resumo-frete';
-    box.innerHTML = `Não conseguimos calcular a distância deste CEP.
-      Aplicamos a taxa mínima de <b>${formatBRL(taxaEntrega)}</b> — se houver diferença,
-      combinamos com você pelo WhatsApp antes do envio.`;
+  let ponto = null;
+  for (const consulta of tentativas){
+    try { ponto = await coordenadasDe(consulta); } catch (e) { ponto = null; }
+    if (ponto) break;
   }
+
+  if (!ponto){
+    entregaForaDeArea = true;
+    box.className = 'resumo-frete erro';
+    box.innerHTML = `Não consegui localizar este endereço no mapa.
+      <a href="${linkWhatsappEntrega(null)}" target="_blank" rel="noopener"><b>Fale comigo no WhatsApp</b></a>
+      que eu combino a entrega — ou escolha <b>Retirada</b> acima.`;
+    return;
+  }
+
+  distanciaKm = distanciaEntre(CONFIG.entrega.origemLat, CONFIG.entrega.origemLng, ponto.lat, ponto.lng);
+  const taxa = taxaPorDistancia(distanciaKm);
+
+  if (taxa === null){
+    taxaEntrega = 0;
+    entregaForaDeArea = true;
+    box.className = 'resumo-frete erro';
+    box.innerHTML = `Seu endereço está a cerca de <b>${distanciaKm.toFixed(1)} km</b> da loja.
+      Acima de 20 km eu combino a entrega direto com você.
+      <a href="${linkWhatsappEntrega(distanciaKm)}" target="_blank" rel="noopener"><b>Falar no WhatsApp</b></a>
+      — ou escolha <b>Retirada</b> acima, sem taxa.`;
+    return;
+  }
+
+  taxaEntrega = taxa;
+  box.className = 'resumo-frete ok';
+  box.innerHTML = `Taxa de entrega: <b>${formatBRL(taxa)}</b>
+    <span class="muted-frete">(cerca de ${distanciaKm.toFixed(1)} km da loja)</span>`;
 }
 
 /* =========================================================
@@ -1804,6 +1857,16 @@ function renderSteps(containerId, atual){
 formatCelularInput(document.getElementById('input-celular'));
 formatCepInput(document.getElementById('input-cep'));
 
+/* O frete e calculado quando o CEP chega, antes de o cliente digitar o
+   numero. Entao recalcula de novo quando ele termina de mexer em qualquer
+   campo do endereco. "change" so dispara ao sair do campo, nao a cada
+   tecla, entao e uma consulta por campo alterado. */
+['input-rua','input-numero','input-bairro','input-cidade'].forEach((id) => {
+  document.getElementById(id).addEventListener('change', () => {
+    if (modoEntrega === 'entrega') calcularFrete();
+  });
+});
+
 /* Alternar entre Entrega e Retirada */
 document.querySelectorAll('.opcao-entrega').forEach(btn => {
   btn.addEventListener('click', () => {
@@ -1883,7 +1946,7 @@ document.getElementById('form-checkout').addEventListener('submit', (e) => {
     if (!cidadeOk) valido = false;
 
     if (entregaForaDeArea) {
-      alert('Seu endereço está fora da nossa área de entrega. Escolha a opção Retirada ou fale conosco pelo WhatsApp.');
+      alert('Ainda preciso combinar a entrega deste endereço com você pelo WhatsApp (81 97342-5000), ou você pode escolher a opção Retirada.');
       return;
     }
   }
