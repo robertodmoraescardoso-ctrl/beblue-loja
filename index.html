@@ -1186,7 +1186,44 @@ async function dispararEmail(pedidoId, tipo){
   }
 }
 
-const avisarPedidoRecebido = (id) => dispararEmail(id, 'recebido');
+/* Qual versao da funcao de e-mail esta publicada no servidor.
+
+   Isto existe por um motivo concreto: a versao 1 nao conhece o tipo
+   "recebido" e trata qualquer tipo desconhecido como recibo. Se a loja
+   pedisse o aviso de compra com a versao 1 no ar, o cliente receberia um
+   COMPROVANTE DE PAGAMENTO antes de pagar.
+
+   Entao a loja pergunta antes. A pergunta e feita sem pedido_id: as duas
+   versoes param logo na entrada, sem mandar e-mail nenhum — serve so para
+   ler o numero da versao na resposta. Enquanto for 1, a loja fica quieta, e
+   no dia em que a funcao nova for publicada a automacao liga sozinha, sem
+   precisar mexer aqui. */
+let versaoFuncaoEmail = null;
+
+async function funcaoEmailEntendeRecebido(){
+  if (versaoFuncaoEmail !== null) return versaoFuncaoEmail >= 2;
+  const cfg = CONFIG.integracaoAdmin;
+  if (!cfg.ativo || !cfg.apiUrl || !cfg.apiKey) return false;
+  const urlFuncao = cfg.apiUrl.replace(/\/rest\/v1\/?$/, '') + '/functions/v1/enviar-email';
+  try {
+    const resp = await fetch(urlFuncao, {
+      method: 'POST', headers: headersApi(), body: JSON.stringify({})
+    });
+    const d = await resp.json().catch(() => ({}));
+    versaoFuncaoEmail = Number(d.versao) || 1;
+  } catch (e){
+    versaoFuncaoEmail = 1;
+  }
+  if (versaoFuncaoEmail < 2){
+    console.warn('Funcao de e-mail desatualizada no servidor: aviso de compra suspenso.');
+  }
+  return versaoFuncaoEmail >= 2;
+}
+
+async function avisarPedidoRecebido(id){
+  if (!await funcaoEmailEntendeRecebido()) return;
+  return dispararEmail(id, 'recebido');
+}
 
 /* Recibo automatico. A loja so pede; quem decide e o servidor, que pergunta
    a InfinitePay se o pagamento caiu antes de mandar qualquer coisa. */
